@@ -1,4 +1,4 @@
-"""Owner-controlled persistent permission for the selected low-level profile."""
+"""Owner-controlled persistent permission for a locally configured channel profile."""
 import copy
 import json
 from pathlib import Path
@@ -31,10 +31,19 @@ class StandingPermit:
                     or type(data['version']) is not int or data['version'] != 1
                     or type(data['enabled']) is not bool
                     or type(data['output_pending']) is not bool
-                    or json.dumps(data['channels'], sort_keys=True) != json.dumps(CHANNELS, sort_keys=True)
+                    or not isinstance(data['channels'], dict)
+                    or data['channels'].keys() != CHANNELS.keys()
                     or data['suspended_reason'] not in (None, 'unknown_execution',
                                                          'unclean_output')):
                 raise ValueError('Invalid standing permission')
+            for profile in data['channels'].values():
+                if (not isinstance(profile, dict) or profile.keys() != {'cap', 'modes'}
+                        or type(profile['cap']) is not int or not 0 <= profile['cap'] <= 100
+                        or not isinstance(profile['modes'], list) or not profile['modes']
+                        or any(type(mode) is not int or not 1 <= mode <= 4
+                               for mode in profile['modes'])
+                        or len(set(profile['modes'])) != len(profile['modes'])):
+                    raise ValueError('Invalid standing channel profile')
             self.data = data
             if data['output_pending']:
                 self.data['suspended_reason'] = 'unclean_output'

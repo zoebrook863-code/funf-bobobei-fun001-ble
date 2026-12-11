@@ -21,11 +21,27 @@
 
 ## 常态许可
 
-permit 在本机明确确认后保存常态许可。当前预设为 suction、vibration 各模式1/上限1，electric 上限0。许可跨重启保存，直到本人撤销。正常断开后会尝试重连，新的会话从零目标开始。
+permit 在本机明确确认后保存常态许可。首次安装预设为 suction、vibration 各模式1/上限1，electric 上限0。已保存的本机许可支持三路自定义范围。许可跨重启保存，直到本人撤销。正常断开后会尝试重连，新的会话从零目标开始。
 
 输出结果未知时进入暂停状态。本人先物理关机处理，再按控制台提示确认恢复。MCP的 emergency_stop 和 release_control 会持久撤销该许可。
 
 普通 stop 后可以自动重新进入零目标就绪状态。重新连接或停止后，客户端读取 status，按 standing_retry_after 等待，再使用新的 session_id。
+
+## 自定义常态范围
+
+许可文件位于private/standing-control/permission.json，由本机控制服务管理。首次使用时先通过控制台permit完成现场确认并生成许可。调整范围前，在控制台输入quit，等待服务正常退出，再编辑该文件中的channels对象。
+
+每路保留cap和modes两个字段。cap是0–100整数，modes是1–4中的非空、不重复整数列表。三路键分别为suction、vibration、electric。以下是channels对象的通用结构示例。
+
+```json
+{
+  "suction": {"cap": 1, "modes": [1]},
+  "vibration": {"cap": 1, "modes": [1]},
+  "electric": {"cap": 0, "modes": [1]}
+}
+```
+
+仅调整channels中的上限与模式。保留version、enabled、output_pending和suspended_reason等已有字段，未知输出与异常退出按恢复流程处理。重新启动控制服务后，它会严格校验保存的配置。使用status核对standing_channels，连接并完成归零后，authorized_channels显示实际会话范围。授权范围的扩大需要对应的现场验收，已有实测范围见安全说明。
 
 ## MCP目标语义
 

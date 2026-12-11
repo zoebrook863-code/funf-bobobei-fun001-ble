@@ -56,6 +56,58 @@ class StandingTests(unittest.TestCase):
             'session_id': state.session_id, 'key': key,
             'state': {'suction': {'level': 1}, 'vibration': {'level': 1}}}, 'client')
 
+    def write_custom_permission(self, *, pending=False):
+        data = self.permit.snapshot()
+        data.pop('generation')
+        data.update(enabled=True, output_pending=pending, channels={
+            'suction': {'cap': 100, 'modes': [1, 2, 3, 4]},
+            'vibration': {'cap': 100, 'modes': [1, 2, 3, 4]},
+            'electric': {'cap': 37, 'modes': [1, 2, 3, 4]},
+        })
+        self.permit.path.write_text(json.dumps(data), encoding='utf-8')
+        return data
+
+    def test_custom_profile_restores_all_modes_and_enforces_caps(self):
+        data = self.write_custom_permission()
+        permit = StandingPermit(self.directory)
+        state = self.build(permit)
+        self.ready(state)
+        self.assertEqual(permit.snapshot()['channels'], data['channels'])
+        for mode in range(1, 5):
+            result = state.execute('set_state', {
+                'session_id': state.session_id, 'key': f'custom-mode-{mode}',
+                'state': {name: {'level': 100, 'mode': mode} for name in CHANNELS}}, 'client')
+            self.assertEqual(result['outcome'], 'gatt_ack')
+            self.assertEqual([result['state'][name]['level'] for name in CHANNELS], [100, 100, 37])
+            self.assertTrue(all(value['mode'] == mode for value in result['state'].values()))
+        state.close()
+        self.assertEqual(StandingPermit(self.directory).snapshot()['channels'], data['channels'])
+
+    def test_custom_profile_keeps_unclean_output_suspended(self):
+        data = self.write_custom_permission(pending=True)
+        permit = StandingPermit(self.directory)
+        self.assertEqual(permit.snapshot()['suspended_reason'], 'unclean_output')
+        self.assertEqual(permit.snapshot()['channels'], data['channels'])
+        state = self.build(permit)
+        self.assertFalse(state.status()['authorization_active'])
+        self.assertEqual(state.link.connect_count, 0)
+
+    def test_invalid_custom_profile_is_rejected(self):
+        invalid = [
+            {'cap': True, 'modes': [1]}, {'cap': -1, 'modes': [1]},
+            {'cap': 101, 'modes': [1]}, {'cap': 1, 'modes': []},
+            {'cap': 1, 'modes': [True]}, {'cap': 1, 'modes': [5]},
+            {'cap': 1, 'modes': [1, 1]}, {'cap': 1, 'modes': 'all'},
+            {'cap': 1, 'modes': [1], 'extra': True}, None,
+        ]
+        for profile in invalid:
+            with self.subTest(profile=profile):
+                data = self.write_custom_permission()
+                data['channels']['electric'] = profile
+                self.permit.path.write_text(json.dumps(data), encoding='utf-8')
+                with self.assertRaises(ValueError):
+                    StandingPermit(self.directory)
+
     def test_disabled_permission_does_not_connect(self):
         self.clock.now += 3600
         self.assertFalse(self.state.status()['standing_enabled'])

@@ -22,7 +22,7 @@ from fun001_core import (BleLink, ControlRejected, MAX_GRANT_SECONDS,
                          RealSafetyController, SCOPE)
 from fun001_protocol import FUNCTIONS, MODE_NAMES
 from local_runtime import LoopbackClient, LoopbackServer, RequestRejected
-from standing_permit import CHANNELS, StandingPermit
+from standing_permit import StandingPermit
 
 RUNTIME = Path(__file__).resolve().parents[1] / 'private' / 'control'
 DEFAULT_PORT = 18762
@@ -423,7 +423,7 @@ def owner_console():
                         print('上次输出结果未知，请先关闭设备电源再重新开机。')
                         if input('输入“已关机”确认完成断电重启，其他输入取消。\n').strip() != '已关机':
                             continue
-                    print('常态配置：' + json.dumps(CHANNELS, ensure_ascii=False))
+                    print('常态配置：' + json.dumps(current['standing_channels'], ensure_ascii=False))
                     print('许可会跨重启保存，设备可用时自动连接并归零，随后接受范围内的新指令。')
                     print(ON_SITE)
                     if input('输入“开启常态许可”确认本次设置，其他输入取消。\n').strip() != '开启常态许可':

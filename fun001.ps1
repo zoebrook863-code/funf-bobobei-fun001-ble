@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('status', 'audit', 'guide', 'plan', 'mcp', 'test', 'bluetooth-check', 'inspect', 'bench-stop', 'bench-pulse', 'bench-disconnect', 'mock', 'mock-status', 'mock-mcp', 'control', 'control-status', 'control-mcp', 'control-check', 'control-check-stop', 'diagnose', 'observe', 'sentinel', 'phase2', 'http-init', 'http-mcp', 'startup-install', 'startup-start', 'startup-status', 'startup-disable', 'setup')]
+    [ValidateSet('status', 'audit', 'guide', 'plan', 'mcp', 'test', 'bluetooth-check', 'inspect', 'bench-stop', 'bench-pulse', 'bench-disconnect', 'mock', 'mock-status', 'mock-mcp', 'control', 'control-status', 'control-mcp', 'control-check', 'control-check-stop', 'diagnose', 'observe', 'sentinel', 'phase2', 'http-init', 'http-mcp', 'startup-install', 'startup-start', 'startup-status', 'startup-disable', 'startup-show', 'startup-hide', 'setup')]
     [string]$Action = 'status'
 )
 $ErrorActionPreference = 'Stop'

@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('install', 'start', 'status', 'disable')]
+    [ValidateSet('install', 'start', 'status', 'disable', 'show', 'hide')]
     [string]$Action = 'status'
 )
 $ErrorActionPreference = 'Stop'
@@ -7,6 +7,50 @@ $projectRoot = Split-Path -Parent $PSScriptRoot
 $runtime = Join-Path $projectRoot 'private\startup'
 $launcher = Join-Path $projectRoot 'scripts\launch-fun001-stack.vbs'
 $startupEntry = Join-Path ([Environment]::GetFolderPath('Startup')) 'launch-fun001-stack.vbs'
+if ($Action -eq 'show' -or $Action -eq 'hide') {
+    $statePath = Join-Path $runtime 'control.json'
+    if (-not (Test-Path -LiteralPath $statePath)) { throw 'Start the control component first.' }
+    $controlState = Get-Content -Raw -LiteralPath $statePath | ConvertFrom-Json
+    $supervisor = Get-Process -Id $controlState.supervisor_pid -ErrorAction SilentlyContinue
+    if (-not $supervisor -or $supervisor.StartTime.ToUniversalTime() -ne ([datetime]$controlState.supervisor_started).ToUniversalTime()) {
+        throw 'The recorded control supervisor is no longer running.'
+    }
+    if (-not ('Fun001ConsoleWindow' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class Fun001ConsoleWindow {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern IntPtr FindWindow(IntPtr className, string title);
+    [DllImport("user32.dll")]
+    public static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+    [DllImport("user32.dll")]
+    public static extern bool ShowWindowAsync(IntPtr window, int command);
+    [DllImport("user32.dll")]
+    public static extern bool IsWindowVisible(IntPtr window);
+}
+'@
+    }
+    $window = [Fun001ConsoleWindow]::FindWindow([IntPtr]::Zero, 'FUNF owner console')
+    [uint32]$windowProcessId = 0
+    [void][Fun001ConsoleWindow]::GetWindowThreadProcessId($window, [ref]$windowProcessId)
+    if ($window -eq [IntPtr]::Zero -or $windowProcessId -ne $supervisor.Id) {
+        throw 'The control console window could not be verified.'
+    }
+    $windowCommand = if ($Action -eq 'show') { 5 } else { 0 }
+    if (-not [Fun001ConsoleWindow]::ShowWindowAsync($window, $windowCommand)) {
+        throw 'Cannot change control console visibility.'
+    }
+    $expectedVisible = $Action -eq 'show'
+    for ($attempt = 0; $attempt -lt 20; $attempt++) {
+        if ([Fun001ConsoleWindow]::IsWindowVisible($window) -eq $expectedVisible) {
+            @{ ControlSupervisorPid = $supervisor.Id; ConsoleVisible = $expectedVisible } | ConvertTo-Json -Compress
+            exit 0
+        }
+        Start-Sleep -Milliseconds 50
+    }
+    throw 'Control console visibility did not reach the requested state.'
+}
 if ($Action -eq 'disable') {
     if (Test-Path -LiteralPath $startupEntry) {
         if ((Get-Content -Raw -LiteralPath $startupEntry) -notmatch 'FUN001 automatic startup') {
