@@ -64,3 +64,13 @@ set_state 和 run_state_seconds 接受完整目标，省略的通道归零。set
 ```
 
 applied_state表示执行阶段的最近一次应答目标，最终state对应清理结果。execution_outcome和zero_outcome分别记录执行与归零结果。unknown需要现场处理。定时截止时由看门狗先完成归零的情况会标明resident_command_ttl_stop。
+
+## 故障诊断
+
+未知输出时先物理关机处理设备，再按本机permit提示恢复。status中的failure包括cause、exception_type、phase、frame_index、elapsed_ms、stop_requested及该次清理的stop_outcome和stop_failure。原因使用受控标签，驱动原始文本按脱敏边界处理。
+
+last_stop_outcome与last_stop_failure记录最近一次停止尝试。未知锁存下总体outcome仍为unknown，需要分别查看执行失败和停止应答。停止帧得到ATT应答后，物理停止仍需现场观察确认。
+
+run_seconds和run_state_seconds回执的execution_failure与zero_failure分别描述执行及清理。定时末段剩余时间低于观察到的请求耗时预算时，转入等待和归零清理。系统调度或新的链路异常仍可能导致超时或提前结束。
+
+受限日志位于private/control/failures.log，记录时间和脱敏原因，单文件最大256KiB，保留一份轮转备份。共享故障材料前按安全说明复核。

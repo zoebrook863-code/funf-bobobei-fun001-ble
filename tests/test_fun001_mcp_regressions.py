@@ -110,6 +110,23 @@ class RunRegressionTests(unittest.TestCase):
         self.assertEqual(result['outcome'], 'rejected_or_unknown')
         self.assertEqual(result['zero_outcome'], 'gatt_ack')
 
+    def test_short_tail_does_not_start_a_write_beyond_its_ttl(self):
+        class DeadlineClient(FakeClient):
+            def request(self, action, arguments=None):
+                result = super().request(action, arguments)
+                if action == 'set_intensity' and arguments['level'] and arguments['ttl'] <= self.delay:
+                    return {'outcome': 'unknown', 'level': None}
+                return result
+        self.client = DeadlineClient()
+        self.client.delay = 0.25
+        result = self.run_for(10)
+        self.assertEqual(result['outcome'], 'gatt_ack')
+        self.assertAlmostEqual(self.client.now, 10)
+        writes = [args for action, args in self.client.calls
+                  if action == 'set_intensity' and args['level']]
+        self.assertTrue(all(args['ttl'] > self.client.delay for args in writes))
+        self.assertEqual(self.client.calls[-1][1]['level'], 0)
+
     def test_fractional_duration_obeys_deadline(self):
         self.run_for(1.2)
         self.assertAlmostEqual(self.client.now, 1.2)

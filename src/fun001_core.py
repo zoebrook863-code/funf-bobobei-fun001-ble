@@ -19,6 +19,8 @@ import concurrent.futures
 import copy
 import ctypes
 import gc
+import json
+import logging
 import os
 import secrets
 import threading
@@ -35,6 +37,21 @@ MAX_GRANT_SECONDS = 1200
 SCOPE = 'real_local_ble'
 ES_CONTINUOUS = 0x80000000
 ES_SYSTEM_REQUIRED = 0x00000001
+
+
+FAILURE_LOG = logging.getLogger('fun001.failures')
+FAILURE_LOG.addHandler(logging.NullHandler())
+FAILURE_LOG.propagate = False
+
+
+def _failure_cause(exc):
+    # Driver text may contain device identifiers. Retain only known labels.
+    labels = {'gatt_write_timeout', 'state_deadline_expired',
+              'output_journal_unavailable', 'link_not_open', 'link_not_started',
+              'link_closed', 'BleakError', 'OSError', 'TimeoutError',
+              'RuntimeError', 'PermissionError', 'CancelledError'}
+    value = str(exc)
+    return value if value in labels else type(exc).__name__
 
 
 class ControlRejected(ValueError):
@@ -276,6 +293,9 @@ class RealSafetyController:
         self.desired_state = {name: {'level': 0, 'mode': 1} for name in FUNCTIONS}
         self.desired_level = 0
         self.result = 'idle'
+        self.failure = None
+        self.last_stop_outcome = None
+        self.last_stop_failure = None
         self.reason = 'initial'
         self.results = {}
         self.recent_commands = deque()
@@ -314,6 +334,9 @@ class RealSafetyController:
                 'manual_power_off_required': outcome == 'unknown',
                 'desired_level': self.desired_level,
                 'outcome': outcome, 'reason': self.reason,
+                'failure': copy.deepcopy(self.failure),
+                'last_stop_outcome': self.last_stop_outcome,
+                'last_stop_failure': self.last_stop_failure,
                 'authorization_active': self.token is not None,
                 'authorization_mode': ('standing' if self.persistent_authorization else 'timed')
                                       if self.token is not None else 'none',
@@ -353,6 +376,8 @@ class RealSafetyController:
         self._clear_desired()
         self.command_deadline = None
         self.reason = reason
+        self.last_stop_outcome = 'unknown'
+        self.last_stop_failure = None
         self._sleep(False)
         if reason == 'ble_disconnected' and was_nonzero:
             # The link vanished while a nonzero value may have been applied.
@@ -361,7 +386,9 @@ class RealSafetyController:
             try:
                 self._write_stop()
                 self.result = 'gatt_ack'
-            except (UnknownExecution, LinkUnavailable):
+                self.last_stop_outcome = 'gatt_ack'
+            except (UnknownExecution, LinkUnavailable) as exc:
+                self.last_stop_failure = _failure_cause(exc)
                 self.result = 'unknown'
                 self.unknown_latched = True
         else:
@@ -470,6 +497,9 @@ class RealSafetyController:
             # A confirmed owner grant plus a successful zero barrier is the
             # only operator-approved reset of a latched unknown.
             self.unknown_latched = False
+            self.failure = None
+            self.last_stop_outcome = None
+            self.last_stop_failure = None
             now = self.clock()
             self.function = 'vibration' if 'vibration' in profiles else next(iter(profiles))
             self.channel_profiles = profiles
@@ -566,11 +596,14 @@ class RealSafetyController:
             self._stop_and_release('link_unavailable', write=False)
             result = {'outcome': 'unknown', 'level': None, 'state': None}
         else:
+            phase = 'prepare'
+            frame_index = None
             try:
                 changed_mode = any(old['level'] and target[name]['level']
                                    and old['mode'] != target[name]['mode']
                                    for name, old in self.desired_state.items())
                 if changed_mode:
+                    phase = 'mode_stop'
                     self._write_stop()
                     self._clear_desired()
                 if not nonzero:
@@ -586,11 +619,14 @@ class RealSafetyController:
                         {name: value['mode'] for name, value in target.items()},
                         max_intensity=100)
                 if nonzero:
+                    phase = 'output_journal'
                     self._journal_output(True)
-                for frame in frames:
+                phase = 'write'
+                for frame_index, frame in enumerate(frames, 1):
                     if nonzero and (self._stop_requested.is_set() or self.clock() >= now + ttl):
                         raise UnknownExecution('state_deadline_expired')
                     self.link.write(frame)
+                phase = 'deadline_check'
                 if nonzero and (self._stop_requested.is_set() or self.clock() >= now + ttl):
                     raise UnknownExecution('state_deadline_expired')
                 if not nonzero:
@@ -610,10 +646,20 @@ class RealSafetyController:
                                    'requested_level': requested[single]['level'],
                                    'clamped': requested[single]['level'] != target[single]['level'],
                                    'function': single, 'mode': target[single]['mode']})
-            except (UnknownExecution, LinkUnavailable):
+            except (UnknownExecution, LinkUnavailable) as exc:
+                self.failure = {
+                    'cause': _failure_cause(exc), 'exception_type': type(exc).__name__,
+                    'phase': phase, 'frame_index': frame_index,
+                    'elapsed_ms': round(max(0, self.clock() - now) * 1000),
+                    'stop_requested': self._stop_requested.is_set(),
+                }
                 self.unknown_latched = True
                 self._stop_and_release('unknown_execution')
-                result = {'outcome': 'unknown', 'level': None, 'state': None}
+                self.failure.update(stop_outcome=self.last_stop_outcome,
+                                    stop_failure=self.last_stop_failure)
+                FAILURE_LOG.error(json.dumps(self.failure, sort_keys=True))
+                result = {'outcome': 'unknown', 'level': None, 'state': None,
+                          'failure': copy.deepcopy(self.failure)}
         self.results[key] = (payload, copy.deepcopy(result))
         return result
 

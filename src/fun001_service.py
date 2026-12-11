@@ -10,6 +10,8 @@ known link-loss risk. Planned exits attempt the observed stop frame.
 import argparse
 import http.client
 import json
+from logging.handlers import RotatingFileHandler
+import logging
 from pathlib import Path
 import secrets
 import sys
@@ -18,7 +20,7 @@ import time
 
 from ble_readonly import load_binding
 from device_safety import live_nonzero_allowed
-from fun001_core import (BleLink, ControlRejected, MAX_GRANT_SECONDS,
+from fun001_core import (FAILURE_LOG, BleLink, ControlRejected, MAX_GRANT_SECONDS,
                          RealSafetyController, SCOPE)
 from fun001_protocol import FUNCTIONS, MODE_NAMES
 from local_runtime import LoopbackClient, LoopbackServer, RequestRejected
@@ -398,6 +400,10 @@ def parse_grant(command):
 def owner_console():
     state = ControlState(BleLink(load_binding()), permit=StandingPermit())
     relay = ControlServer(state=state)
+    failure_handler = RotatingFileHandler(
+        RUNTIME / 'failures.log', maxBytes=262144, backupCount=1, encoding='utf-8', delay=True)
+    failure_handler.setFormatter(logging.Formatter('%(asctime)s %(message)s'))
+    FAILURE_LOG.addHandler(failure_handler)
     relay.start()
     print('本机控制服务已启动，仅绑定 127.0.0.1。')
     print('风险提示：已观察到BLE断链后持续动作。停止依赖进程与链路，异常时需要现场物理关机。')
@@ -500,6 +506,8 @@ def owner_console():
         pass
     finally:
         relay.close()
+        FAILURE_LOG.removeHandler(failure_handler)
+        failure_handler.close()
         print('本机控制服务已关闭。')
 
 

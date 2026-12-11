@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import json
 import sys
 import threading
 import unittest
@@ -104,6 +105,34 @@ class SafetyCoreTests(unittest.TestCase):
 
     def send(self, level=1, key='request', **kwargs):
         return self.controller.set_level(self.token, level=level, key=key, **kwargs)
+
+    def test_failed_write_exposes_safe_cause_and_stop_ack_separately(self):
+        controller = self.authorize(allowed=True)
+        original = self.link.write
+        def write(frame):
+            if frame[1:] == ONE_BODY:
+                raise UnknownExecution('gatt_write_timeout')
+            return original(frame)
+        self.link.write = write
+        result = self.send()
+        self.assertEqual(result['outcome'], 'unknown')
+        self.assertEqual(result['failure']['cause'], 'gatt_write_timeout')
+        self.assertEqual(result['failure']['phase'], 'write')
+        self.assertEqual(result['failure']['stop_outcome'], 'gatt_ack')
+        self.assertTrue(controller.status()['unknown_latched'])
+        self.assertEqual(controller.status()['failure'], result['failure'])
+
+    def test_driver_text_is_removed_from_failure_details(self):
+        controller = self.authorize(allowed=True)
+        original = self.link.write
+        def write(frame):
+            if frame[1:] == ONE_BODY:
+                raise UnknownExecution('synthetic-private-driver-detail')
+            return original(frame)
+        self.link.write = write
+        result = self.send()
+        self.assertEqual(result['failure']['cause'], 'UnknownExecution')
+        self.assertNotIn('synthetic-private-driver-detail', json.dumps(controller.status()))
 
     def test_fresh_service_is_idle_not_unknown(self):
         controller = self.build()

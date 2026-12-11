@@ -133,14 +133,22 @@ def _run_timed(client, session, seconds, action, arguments, *, cancel, clock, wa
     wait = wait if wait is not None else cancel.wait
     deadline = clock() + seconds
     result = {'outcome': 'cancelled', 'level': None}
+    write_budget = 0.05
     try:
         while not cancel.is_set():
             remaining = deadline - clock()
             if remaining <= 0:
                 break
+            # Hand the final interval to cleanup instead of starting another
+            # nonzero write with less than the observed request latency.
+            if remaining <= write_budget:
+                wait(remaining)
+                break
+            request_started = clock()
             result = client.request(action, {
                 'session_id': session, **arguments,
                 'key': secrets.token_hex(8), 'ttl': min(1.0, remaining)})
+            write_budget = max(write_budget, clock() - request_started + 0.05)
             if result.get('outcome') != 'gatt_ack':
                 break
             if cancel.is_set() or clock() >= deadline:
@@ -186,7 +194,9 @@ def _run_timed(client, session, seconds, action, arguments, *, cancel, clock, wa
               'applied_level': execution.get('level'),
               'applied_mode': execution.get('mode'),
               'applied_state': execution.get('state'),
-              'execution_outcome': execution.get('outcome')}
+              'execution_outcome': execution.get('outcome'),
+              'execution_failure': execution.get('failure'),
+              'zero_failure': zero.get('failure')}
     return result
 
 
