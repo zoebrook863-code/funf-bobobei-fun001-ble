@@ -15,7 +15,7 @@ import time
 
 import readonly
 from fun001_core import SCOPE
-from fun001_service import ControlClient
+from fun001_service import ControlClient, prepare_standing_write
 from fun001_protocol import FUNCTIONS, MODE_NAMES
 
 SESSION = {'type': 'string', 'minLength': 1, 'maxLength': 128,
@@ -131,6 +131,8 @@ def _run_timed(client, session, seconds, action, arguments, *, cancel, clock, wa
         raise ValueError('Invalid timed command arguments')
     cancel = cancel if cancel is not None else threading.Event()
     wait = wait if wait is not None else cancel.wait
+    if isinstance(client, ControlClient):
+        prepare_standing_write(client.request, session, action, arguments, cancel=cancel)
     deadline = clock() + seconds
     result = {'outcome': 'cancelled', 'level': None}
     write_budget = 0.05
@@ -217,6 +219,8 @@ def dispatch(request, client, *, cancel=None):
                 runner = run_seconds if name == 'run_seconds' else run_state_seconds
                 result = runner(client, arguments, cancel=cancel)
             else:
+                if isinstance(client, ControlClient) and name in ('set_intensity', 'set_state'):
+                    prepare_standing_write(client.request, arguments.get('session_id'), name, arguments, cancel=cancel)
                 result = client.request(name, arguments)
             failed = (name != 'status' and result.get('outcome') != 'gatt_ack')
         except (OSError, ValueError, http.client.HTTPException):

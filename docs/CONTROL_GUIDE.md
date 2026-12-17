@@ -21,11 +21,11 @@
 
 ## 常态许可
 
-permit 在本机明确确认后保存常态许可。首次安装预设为 suction、vibration 各模式1/上限1，electric 上限0。已保存的本机许可支持三路自定义范围。许可跨重启保存，直到本人撤销。正常断开后会尝试重连，新的会话从零目标开始。
+permit 在本机明确确认后保存常态许可。首次安装预设为 suction、vibration 各模式1/上限1，electric 上限0。已保存的本机许可支持三路自定义范围。许可跨重启保存，直到本人撤销。空闲时让出蓝牙。收到符合许可的非零指令后才连接，并先执行归零屏障。手机 App 占用设备时，先从手机断开再用电脑控制。
 
 输出结果未知时进入暂停状态。本人先物理关机处理，再按控制台提示确认恢复。MCP的 emergency_stop 和 release_control 会持久撤销该许可。
 
-普通 stop 后可以自动重新进入零目标就绪状态。重新连接或停止后，客户端读取 status，按 standing_retry_after 等待，再使用新的 session_id。
+收到归零应答或执行 `stop` 后，服务释放蓝牙。待机时 `status` 返回供下一次指令使用的 `session_id`，此时 `standing_on_demand` 为真，`link_connected` 和 `authorization_active` 为假。MCP 客户端可直接使用这个标识发起控制，首次连接时间单独计算，操作结束后请用新的 `status` 取得下一次会话标识。
 
 ## 自定义常态范围
 
@@ -45,7 +45,7 @@ permit 在本机明确确认后保存常态许可。首次安装预设为 suctio
 
 ## MCP目标语义
 
-set_state 和 run_state_seconds 接受完整目标，省略的通道归零。set_intensity 更新单路并保留其他路当前目标，省略function且level为0时执行全停。
+set_state 和 run_state_seconds 接受完整目标，省略的通道归零。set_intensity 更新单路并保留其他路当前目标，活动会话中省略 `function` 且 `level` 为 0 时执行全停。待机时直接调用 `stop` 可以保持设备断开。
 
 模式范围1–4，强度编码0–100，每路按本机许可上限钳制。直接调用set_intensity/set_state时使用新的幂等key，相同key绑定相同内容，ttl满足0 < ttl <= 1。定时工具自行生成内部key，run_seconds/run_state_seconds的seconds为1–300。
 

@@ -31,6 +31,7 @@ DEFAULT_PORT = 18762
 CREDENTIAL = 'FUN001_API_TOKEN'
 ACTIONS = {
     'status': set(),
+    'prepare_standing': {'session_id', 'action', 'command'},
     'set_intensity': {'session_id', 'level', 'key', 'ttl', 'function', 'mode'},
     'set_state': {'session_id', 'state', 'key', 'ttl'},
     'heartbeat': {'session_id'},
@@ -45,7 +46,8 @@ MAX_SUSTAINED_SECONDS = 300.0
 
 
 class ControlState:
-    def __init__(self, link, clock=None, nonzero_allowed=None, permit=None):
+    def __init__(self, link, clock=None, nonzero_allowed=None, permit=None,
+                 standing_on_demand=False):
         self.link = link
         if nonzero_allowed is None:
             nonzero_allowed = live_nonzero_allowed
@@ -54,7 +56,10 @@ class ControlState:
                                                output_journal=permit.journal if permit else None,
                                                **arguments)
         self.permit = permit
+        self.standing_on_demand = standing_on_demand
+        self.standby_session = None
         self.connecting = False
+        self.connecting_client = None
         self.connect_worker = None
         self.next_connect = 0
         self.owner_recovery = False
@@ -71,7 +76,8 @@ class ControlState:
             # heartbeat and lock deadlines.
             if (self.controller.token is not None
                     and self.controller.desired_level == 0
-                    and self.controller.command_deadline is None):
+                    and self.controller.command_deadline is None
+                    and not (self.standing_on_demand and self.controller.persistent_authorization)):
                 self.controller.heartbeat_deadline = self.controller.session_deadline
                 self.controller.lock_deadline = self.controller.session_deadline
             had_session = self.session_id is not None
@@ -85,7 +91,13 @@ class ControlState:
                 if self.controller.unknown_latched and not self.owner_recovery:
                     self.permit.suspend()
                 policy = self.permit.snapshot()
-                if (policy['enabled'] and not policy['suspended_reason']
+                if self.standing_on_demand:
+                    eligible = policy['enabled'] and not policy['suspended_reason'] and not policy['output_pending']
+                    if not eligible or self.closed:
+                        self.standby_session = None
+                    elif self.session_id is None and not self.connecting and self.standby_session is None:
+                        self.standby_session = secrets.token_hex(16)
+                elif (policy['enabled'] and not policy['suspended_reason']
                         and not policy['output_pending'] and not self.closed
                         and self.session_id is None and not self.connecting
                         and self.clock() >= self.next_connect):
@@ -95,27 +107,66 @@ class ControlState:
                         target=self._connect_standing, args=(policy,), daemon=True)
                     self.connect_worker.start()
 
-    def _connect_standing(self, policy):
+    def _connect_standing(self, policy, standby_session=None, client_id=None):
         try:
             self.controller.authorize(channels=policy['channels'],
                                       allow_unverified=True, persistent=True)
             with self.lock:
                 current = self.permit.snapshot()
                 if (self.closed or not current['enabled'] or current['suspended_reason']
-                        or current['generation'] != policy['generation']):
+                        or current['generation'] != policy['generation']
+                        or (standby_session is not None and standby_session != self.standby_session)):
                     self.controller.emergency_stop()
                 else:
-                    self.controller.heartbeat_deadline = float('inf')
-                    self.controller.lock_deadline = float('inf')
-                    self.session_id = secrets.token_hex(16)
-                    self.client_id = None
+                    if standby_session is None:
+                        self.controller.heartbeat_deadline = float('inf')
+                        self.controller.lock_deadline = float('inf')
+                    self.session_id = standby_session or secrets.token_hex(16)
+                    self.standby_session = None
+                    self.client_id = client_id
         except (OSError, ControlRejected, RuntimeError):
             pass
         finally:
             with self.lock:
+                if self.standing_on_demand and self.standby_session == standby_session:
+                    self.standby_session = None
                 self.connecting = False
+                self.connecting_client = None
                 self.owner_recovery = False
                 self.next_connect = self.clock() + 5
+
+    @staticmethod
+    def _validate_standing_write(policy, action, command):
+        if not isinstance(command, dict) or action not in ('set_intensity', 'set_state'):
+            raise ControlRejected('Invalid standing command')
+        if command.keys() - (ACTIONS[action] - {'session_id'}):
+            raise ControlRejected('Invalid standing command fields')
+        if 'key' in command and (not isinstance(command['key'], str) or not 1 <= len(command['key']) <= 128):
+            raise ControlRejected('Request key required')
+        RealSafetyController._duration(command.get('ttl', 1), 1)
+        if action == 'set_intensity':
+            function = command.get('function', 'vibration')
+            if not isinstance(function, str):
+                raise ControlRejected('Invalid function')
+            state = {function: {key: command[key] for key in ('level', 'mode') if key in command}}
+        else:
+            state = command.get('state')
+        profiles = policy['channels']
+        if not isinstance(state, dict) or state.keys() - profiles.keys():
+            raise ControlRejected('Invalid standing channels')
+        has_output = False
+        for name, value in state.items():
+            if not isinstance(value, dict) or value.keys() - {'level', 'mode'}:
+                raise ControlRejected('Invalid channel state')
+            level = value.get('level')
+            mode = value.get('mode', profiles[name]['modes'][0])
+            if type(level) is not int or not 0 <= level <= 100:
+                raise ControlRejected('Invalid intensity')
+            if type(mode) is not int or mode not in profiles[name]['modes']:
+                raise ControlRejected('Mode outside owner authorization')
+            has_output |= level > 0 and profiles[name]['cap'] > 0
+        if not has_output:
+            raise ControlRejected('No nonzero output permitted for this command')
 
     def enable_standing(self):
         if self.permit is None:
@@ -141,6 +192,7 @@ class ControlState:
     def stop_current(self):
         self.controller.request_emergency_stop()
         with self.lock:
+            self.standby_session = None
             self.controller.emergency_stop()
             self.session_id = None
             self.client_id = None
@@ -153,7 +205,8 @@ class ControlState:
             policy = self.permit.snapshot() if self.permit else None
             status.update({
                 'scope': SCOPE,
-                'session_id': self.session_id,
+                'session_id': self.session_id or self.standby_session,
+                'standing_on_demand': self.standing_on_demand,
                 'controller_claimed': self.client_id is not None,
                 'authorization_active': self.session_id is not None,
                 'cap': self.controller.cap,
@@ -162,7 +215,7 @@ class ControlState:
                 'standing_channels': policy['channels'] if policy else {},
                 'standing_connecting': self.connecting,
                 'standing_retry_after': max(0, self.next_connect - self.clock())
-                    if policy and policy['enabled'] and self.session_id is None
+                    if not self.standing_on_demand and policy and policy['enabled'] and self.session_id is None
                     and not self.connecting and not policy['suspended_reason'] else 0,
             })
             if policy and policy['suspended_reason']:
@@ -218,7 +271,35 @@ class ControlState:
                 # Any authenticated local client may zero and revoke.
                 self.revoke_standing()
                 return self.status()
+            if self.standing_on_demand and action in ('prepare_standing', 'stop', 'release_control'):
+                self.tick()
+                if self.standby_session is not None and arguments.get('session_id') == self.standby_session:
+                    if action == 'stop':
+                        if self.connecting:
+                            self.stop_current()
+                        else:
+                            self.standby_session = None
+                    elif action == 'release_control':
+                        self.revoke_standing()
+                    elif not self.connecting:
+                        policy = self.permit.snapshot()
+                        self._validate_standing_write(policy, arguments.get('action'), arguments.get('command'))
+                        if not self.controller.nonzero_allowed():
+                            raise ControlRejected('Nonzero control unavailable')
+                        self.connecting = True
+                        self.connecting_client = client_id
+                        self.connect_worker = threading.Thread(
+                            target=self._connect_standing,
+                            args=(policy, self.standby_session, client_id), daemon=True)
+                        self.connect_worker.start()
+                    elif self.connecting_client != client_id:
+                        raise ControlRejected('Controller lock held')
+                    return self.status()
             self._check_session(arguments)
+            if action == 'prepare_standing':
+                if self.client_id is not None and self.client_id != client_id:
+                    raise ControlRejected('Controller lock held')
+                return self.status()
             if action == 'client_closed':
                 if self.client_id == client_id:
                     self.controller.client_disconnected()
@@ -250,9 +331,15 @@ class ControlState:
                 if result.get('outcome') == 'blocked_by_disconnect_safety':
                     return {**result, 'scope': SCOPE,
                             'real_write_enabled': self.controller.nonzero_allowed()}
-                if self.client_id is None and self.controller.token is not None:
-                    self.controller.heartbeat(token)
-                self.client_id = client_id
+                if (self.standing_on_demand and self.controller.persistent_authorization
+                        and result.get('outcome') == 'gatt_ack' and self.controller.desired_level == 0):
+                    self.controller.release_zero()
+                    self.session_id = None
+                    self.client_id = None
+                else:
+                    if self.client_id is None and self.controller.token is not None:
+                        self.controller.heartbeat(token)
+                    self.client_id = client_id
                 return {**result, 'scope': SCOPE,
                         'real_write_enabled': self.controller.nonzero_allowed()}
             if action == 'heartbeat':
@@ -328,10 +415,47 @@ def sustained_state(state, channels, seconds, *, clock=time.monotonic, sleep=tim
                               clock=clock, sleep=sleep)
 
 
+def prepare_standing_write(request, session, action, arguments, *, cancel=None):
+    if cancel is not None and cancel.is_set():
+        raise ControlRejected('Control request cancelled')
+    if action == 'set_intensity':
+        nonzero = type(arguments.get('level')) is int and arguments['level'] > 0
+    else:
+        channels = arguments.get('state')
+        nonzero = isinstance(channels, dict) and any(
+            isinstance(value, dict) and type(value.get('level')) is int and value['level'] > 0
+            for value in channels.values())
+    if not nonzero:
+        return
+    if not isinstance(session, str) or not session:
+        raise ControlRejected('Current session required')
+    status = request('status')
+    if not status.get('standing_on_demand') or status.get('session_id') != session:
+        return
+    if status.get('authorization_active'):
+        return
+    status = request('prepare_standing', {'session_id': session, 'action': action,
+                                         'command': {key: value for key, value in arguments.items()
+                                                     if key != 'session_id'}})
+    deadline = time.monotonic() + 20
+    while status.get('session_id') == session and status.get('standing_connecting'):
+        if time.monotonic() >= deadline or (cancel is not None and cancel.is_set()):
+            raise ControlRejected('Standing connection wait ended')
+        time.sleep(0.1)
+        status = request('status')
+    if (status.get('session_id') != session or not status.get('authorization_active')
+            or (cancel is not None and cancel.is_set())):
+        raise ControlRejected('FUN-001 not available for computer control')
+
+
 def _sustained_command(state, action, arguments, seconds, *, clock, sleep):
-    session = state.status().get('session_id')
+    current = state.status()
+    session = current.get('session_id')
     if not session:
         raise ControlRejected('Current session required')
+    if current.get('standing_on_demand'):
+        prepare_standing_write(lambda name, args=None: state.execute(name, args or {}, 'owner-console'),
+                               session, action, arguments)
     deadline = clock() + seconds
     result = {'outcome': 'cancelled'}
     zero = {'outcome': 'not_attempted'}
@@ -398,7 +522,7 @@ def parse_grant(command):
 
 
 def owner_console():
-    state = ControlState(BleLink(load_binding()), permit=StandingPermit())
+    state = ControlState(BleLink(load_binding()), permit=StandingPermit(), standing_on_demand=True)
     relay = ControlServer(state=state)
     failure_handler = RotatingFileHandler(
         RUNTIME / 'failures.log', maxBytes=262144, backupCount=1, encoding='utf-8', delay=True)
@@ -430,7 +554,7 @@ def owner_console():
                         if input('输入“已关机”确认完成断电重启，其他输入取消。\n').strip() != '已关机':
                             continue
                     print('常态配置：' + json.dumps(current['standing_channels'], ensure_ascii=False))
-                    print('许可会跨重启保存，设备可用时自动连接并归零，随后接受范围内的新指令。')
+                    print('许可会跨重启保存。收到控制指令后连接设备并归零，空闲时释放蓝牙。')
                     print(ON_SITE)
                     if input('输入“开启常态许可”确认本次设置，其他输入取消。\n').strip() != '开启常态许可':
                         continue

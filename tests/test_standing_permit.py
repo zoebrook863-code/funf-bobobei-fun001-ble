@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from fun001_core import ControlRejected
-from fun001_service import ControlState
+from fun001_service import ControlClient, ControlState, prepare_standing_write
 from standing_permit import CHANNELS, StandingPermit
 from test_fun001_core import FakeClock, FakeLink
 
@@ -365,6 +365,104 @@ class StandingTests(unittest.TestCase):
         with self.assertRaises(ControlRejected):
             self.state.execute('set_state', {'session_id': self.state.session_id,
                 'state': {'suction': {'level': 1, 'mode': 2}}, 'key': 'mode'}, 'client')
+
+
+class OnDemandStandingTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.permit = StandingPermit(Path(temp.name) / 'permit')
+        self.link = FakeLink()
+        self.clock = FakeClock()
+        self.state = ControlState(self.link, clock=self.clock, permit=self.permit,
+                                  nonzero_allowed=lambda: True, standing_on_demand=True)
+        self.addCleanup(self.state.close)
+        self.state.enable_standing()
+
+    def request(self, action, args=None):
+        return self.state.execute(action, args or {}, 'synthetic')
+
+    def test_idle_and_zero_do_not_connect_then_nonzero_connects_and_releases(self):
+        status = self.request('status')
+        session = status['session_id']
+        self.assertTrue(session)
+        self.assertFalse(status['authorization_active'])
+        self.assertFalse(status['link_connected'])
+        self.clock.now += 120
+        self.state.tick()
+        prepare_standing_write(self.request, session, 'set_intensity', {'level': 0})
+        with self.assertRaises(ControlRejected):
+            self.request('set_intensity', {'session_id': session, 'level': 0, 'key': 'idle-zero'})
+        self.assertEqual(self.link.connect_count, 0)
+        args = {'function': 'suction', 'mode': 1, 'level': 1, 'key': 'start'}
+        prepare_standing_write(self.request, session, 'set_intensity', args)
+        self.assertEqual(self.link.connect_count, 1)
+        self.assertEqual(len(self.link.frames), 1)  # Zero barrier.
+        result = self.request('set_intensity', {'session_id': session, **args})
+        self.assertEqual(result['outcome'], 'gatt_ack')
+        zero = self.request('set_intensity', {'session_id': session, 'level': 0, 'key': 'end'})
+        self.assertEqual(zero['outcome'], 'gatt_ack')
+        self.assertEqual(len(self.link.frames), 3)
+        self.assertFalse(self.link.connected)
+        self.assertNotEqual(self.request('status')['session_id'], session)
+        self.clock.now += 120
+        self.state.tick()
+        self.assertEqual(self.link.connect_count, 1)
+        self.assertTrue(self.permit.snapshot()['enabled'])
+
+    def test_rejected_and_suspended_commands_leave_bluetooth_idle(self):
+        session = self.request('status')['session_id']
+        for args in ({'function': 'electric', 'level': 1},
+                     {'function': 'suction', 'mode': 2, 'level': 1},
+                     {'function': 'suction', 'level': 101}):
+            with self.subTest(args=args), self.assertRaises(ControlRejected):
+                prepare_standing_write(self.request, session, 'set_intensity', args)
+        self.permit.suspend()
+        state = self.request('status')
+        self.assertIsNone(state['session_id'])
+        self.assertTrue(state['manual_power_off_required'])
+        self.assertEqual(self.link.connect_count, 0)
+
+    def test_unavailable_device_rotates_standby_without_retrying(self):
+        self.link.fail_connect = 'bound_device_not_found'
+        session = self.request('status')['session_id']
+        with self.assertRaises(ControlRejected):
+            prepare_standing_write(self.request, session, 'set_intensity', {'level': 1})
+        self.assertEqual(self.link.frames, [])
+        self.clock.now += 120
+        status = self.request('status')
+        self.assertFalse(status['manual_power_off_required'])
+        self.assertNotEqual(status['session_id'], session)
+        self.assertEqual(self.link.connect_count, 1)
+
+    def test_abandoned_connection_expires_and_disconnects(self):
+        session = self.request('status')['session_id']
+        prepare_standing_write(self.request, session, 'set_intensity', {'level': 1})
+        self.clock.now += 3
+        status = self.request('status')
+        self.assertFalse(status['link_connected'])
+        self.assertNotEqual(status['session_id'], session)
+        self.assertEqual(self.link.connect_count, 1)
+
+    def test_timed_mcp_uses_standby_session_and_returns_zero_after_release(self):
+        from fun001_mcp import run_seconds
+        test = self
+
+        class FakeControlClient(ControlClient):
+            def request(self, action, arguments=None):
+                return test.request(action, arguments)
+
+        def wait(seconds):
+            self.clock.now += seconds
+
+        session = self.request('status')['session_id']
+        result = run_seconds(FakeControlClient(), {'session_id': session,
+                             'function': 'suction', 'level': 1, 'seconds': 1},
+                             clock=self.clock, wait=wait)
+        self.assertEqual(result['execution_outcome'], 'gatt_ack')
+        self.assertEqual(result['zero_outcome'], 'gatt_ack')
+        self.assertEqual(self.link.connect_count, 1)
+        self.assertFalse(self.link.connected)
 
 
 if __name__ == '__main__':

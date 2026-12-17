@@ -331,7 +331,8 @@ class RealSafetyController:
                 'device_confirmed': False,
                 'device_state': 'unknown',
                 'unknown_latched': self.unknown_latched,
-                'manual_power_off_required': outcome == 'unknown',
+                'manual_power_off_required': outcome == 'unknown'
+                    and self.reason != 'zero_barrier_failed:bound_device_not_found',
                 'desired_level': self.desired_level,
                 'outcome': outcome, 'reason': self.reason,
                 'failure': copy.deepcopy(self.failure),
@@ -368,7 +369,7 @@ class RealSafetyController:
         self.desired_level = 0
         self.desired_state = {name: {'level': 0, 'mode': 1} for name in FUNCTIONS}
 
-    def _stop_and_release(self, reason, *, write=True):
+    def _stop_and_release(self, reason, *, write=True, confirmed_zero=False):
         # Revoke first: a late nonzero command cannot pass the token check.
         was_nonzero = self.desired_level > 0
         self.token = None
@@ -382,7 +383,9 @@ class RealSafetyController:
         if reason == 'ble_disconnected' and was_nonzero:
             # The link vanished while a nonzero value may have been applied.
             self.unknown_latched = True
-        if write and self.link.connected:
+        if confirmed_zero:
+            self.last_stop_outcome = 'gatt_ack'
+        elif write and self.link.connected:
             try:
                 self._write_stop()
                 self.result = 'gatt_ack'
@@ -662,6 +665,12 @@ class RealSafetyController:
                           'failure': copy.deepcopy(self.failure)}
         self.results[key] = (payload, copy.deepcopy(result))
         return result
+
+    def release_zero(self):
+        with self._lock:
+            if self.desired_level or self.result != 'gatt_ack' or self.unknown_latched:
+                raise ControlRejected('Zero output not confirmed by GATT')
+            self._stop_and_release('zero_and_release', write=False, confirmed_zero=True)
 
     def stop(self, token):
         with self._lock:
